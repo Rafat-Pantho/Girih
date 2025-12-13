@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <cstring>
 #include <vector>
 
 #include "../../lodepng/lodepng.h"
 #include "../anim/constants.hpp"
 #include "font.hpp"
+#include "gpu_renderer.hpp"
 
 using namespace std;
 
@@ -22,6 +24,22 @@ static RGBA blend(const RGBA &dest, const RGBA &src) {
   out.b = (src.b * src.a + dest.b * (255 - src.a)) / 255;
   out.a = src.a + (dest.a * (255 - src.a)) / 255;
   return out;
+}
+
+static void fillBufferCpu(const std::vector<std::vector<RGBA>>& pix,
+                          const std::vector<std::vector<RGBA>>& overlay,
+                          std::vector<unsigned char>& buffer,
+                          int width,
+                          int height) {
+  unsigned idx = 0;
+  for (int i = 0; i < height; ++i) {
+    for (int j = 0; j < width; ++j) {
+      RGBA combined = blend(pix[i][j], overlay[i][j]);
+      buffer[idx++] = static_cast<unsigned char>(combined.r);
+      buffer[idx++] = static_cast<unsigned char>(combined.g);
+      buffer[idx++] = static_cast<unsigned char>(combined.b);
+    }
+  }
 }
 
 canvas::canvas(int w, int h)
@@ -318,24 +336,39 @@ void canvas::render(const char *filename) {
   // Write PPM header
   file << "P6\n" << WIDTH << " " << HEIGHT << "\n255\n";
 
-  // Buffer all pixel data
-  vector<unsigned char> buffer(WIDTH * HEIGHT * 3);
-  unsigned idx = 0;
+  vector<unsigned char> buffer(static_cast<size_t>(WIDTH) * HEIGHT * 3);
+  bool usedGpu = false;
 
-  for (int i = 0; i < HEIGHT; ++i) {
-    for (int j = 0; j < WIDTH; ++j) {
-      RGBA combined = blend(pix[i][j], ovrly[i][j]);
-      buffer[idx++] = combined.r;
-      buffer[idx++] = combined.g;
-      buffer[idx++] = combined.b;
+#ifdef GIRIH_USE_GPU
+  static bool forceCpu = std::getenv("GIRIH_FORCE_CPU") != nullptr;
+  if (!forceCpu) {
+    std::vector<RGBA> pixFlat(static_cast<size_t>(WIDTH) * HEIGHT);
+    std::vector<RGBA> overlayFlat(static_cast<size_t>(WIDTH) * HEIGHT);
+    for (int row = 0; row < HEIGHT; ++row) {
+      std::memcpy(pixFlat.data() + static_cast<size_t>(row) * WIDTH,
+                  pix[row].data(),
+                  static_cast<size_t>(WIDTH) * sizeof(RGBA));
+      std::memcpy(overlayFlat.data() + static_cast<size_t>(row) * WIDTH,
+                  ovrly[row].data(),
+                  static_cast<size_t>(WIDTH) * sizeof(RGBA));
     }
+    usedGpu = gpuBlendAndPack(pixFlat.data(), overlayFlat.data(), buffer.data(), WIDTH, HEIGHT);
+  }
+#endif
+
+  if (!usedGpu) {
+    fillBufferCpu(pix, ovrly, buffer, WIDTH, HEIGHT);
   }
 
   // Single write call for all pixel data
   file.write(reinterpret_cast<char *>(buffer.data()), buffer.size());
   file.close();
 
-  std::cout << "Saved: " << filename << std::endl;
+  std::cout << "Saved: " << filename;
+#ifdef GIRIH_USE_GPU
+  if (usedGpu) std::cout << " [GPU]";
+#endif
+  std::cout << std::endl;
 
   // **Optimized overlay clearing**
   static const std::vector<RGBA> zeroRow(WIDTH, RGBA(0, 0, 0, 0));
